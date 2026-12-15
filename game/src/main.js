@@ -1,330 +1,383 @@
-// Twin Lanterns game logic: state machine, input (mouse + keyboard
-// magnifier), timer/score/combo, hint, markers and the win/lose overlay.
-import { SCENES, PANEL_W, PANEL_H } from './scenes.js';
-import { paintScene } from './paint.js';
-import { sfxFound, sfxMiss, sfxHint, sfxWin, sfxLose, toggleMute, isMuted } from './sound.js';
-
+// main.js — Twin Lanterns game state, input and rendering.
+// State machine: playing -> won | lost; scenes raise the hunt from
+// Warm-up (10 finds) to Expert (11). Both panels share one diff list.
+"use strict";
 const $ = (id) => document.getElementById(id);
-const left = $('panel-left'), right = $('panel-right');
-const ctxL = left.getContext('2d'), ctxR = right.getContext('2d');
+const canvases = [$("cv-a"), $("cv-b")];
 const params = new URLSearchParams(location.search);
 
 const game = {
-  sceneIndex: 0,
-  phase: 'playing', // playing | won | lost
-  foundOrder: [], // diff indices in the order they were circled
-  score: 0, misses: 0, combo: 1, lastFindAt: 0,
-  secondsLeft: 180, hintIndex: -1, hintUntil: 0,
-  wrongMark: null, // {panel, x, y, until}
-  popIndex: -1, popAt: 0,
-  lens: { panel: 0, x: PANEL_W / 2, y: PANEL_H / 2, visible: false },
-  startedAt: performance.now(),
+  sceneIndex: 0, found: new Set(), score: 0, misses: 0, combo: 1,
+  timeLeft: 240, state: "playing", hintId: null, hintUntil: 0,
+  focusPanel: 0, lens: { x: 310, y: 250, r: 62, visible: false },
+  particles: [], missMark: null, lastTickSecond: -1, startedAt: 0,
 };
-
 const scene = () => SCENES[game.sceneIndex];
-const foundSet = () => new Set(game.foundOrder);
-const remain = () => scene().diffs.length - game.foundOrder.length;
-
-function setMessage(text, kind = '') {
-  const el = $('message');
-  el.textContent = text;
-  el.className = kind;
-}
+const remain = () => scene().diffs.length - game.found.size;
 
 function buildTabs() {
-  const nav = $('scene-tabs');
-  nav.innerHTML = '';
+  const nav = $("scene-tabs");
+  nav.innerHTML = "";
   SCENES.forEach((s, i) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.innerHTML = `${s.icon} ${s.name}<span class="n">${s.diffs.length} diffs</span>`;
-    btn.classList.toggle('active', i === game.sceneIndex);
-    btn.addEventListener('click', () => startScene(i));
-    nav.appendChild(btn);
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tab" + (i === game.sceneIndex ? " active" : "");
+    b.innerHTML = `${s.icon} ${s.name}<small>${s.diffs.length} diffs</small>`;
+    b.addEventListener("click", () => startScene(i));
+    nav.appendChild(b);
   });
 }
-
-function startScene(index, prefind = null) {
+function startScene(index, preset) {
   game.sceneIndex = index;
-  game.phase = 'playing';
-  game.misses = 0;
-  game.combo = 1;
-  game.hintIndex = -1;
-  game.wrongMark = null;
-  game.popIndex = -1;
-  game.secondsLeft = scene().seconds;
+  game.found = new Set();
+  game.score = 0; game.misses = 0; game.combo = 1;
+  game.timeLeft = scene().seconds;
+  game.state = "playing"; game.hintId = null; game.missMark = null;
+  game.particles = []; game.lastTickSecond = -1;
   game.startedAt = performance.now();
-  const pre = prefind ?? scene().tutorial;
-  game.foundOrder = scene().diffs.slice(0, pre).map((_, i) => i);
-  game.score = pre * 100;
-  game.lastFindAt = performance.now();
-  $('overlay').hidden = true;
-  document.querySelectorAll('.scene-name').forEach((el) => {
-    el.textContent = `${scene().icon} ${scene().name} — ${scene().diffs.length} differences`;
+  $("win-overlay").hidden = true;
+  document.querySelectorAll(".panel-title").forEach((el) => {
+    el.textContent = `${scene().icon} ${scene().name} — ${scene().diffs.length} differences · ${scene().level}`;
   });
-  buildTabs();
-  if (pre > 0) setMessage(`${pre} differences are already circled for you — find the other ${remain()}!`);
-  else setMessage(`${scene().blurb} Find all ${scene().diffs.length} differences!`);
-  syncHud();
-}
-
-function syncHud() {
-  $('found-count').textContent = `${game.foundOrder.length}/${scene().diffs.length}`;
-  $('remain-count').textContent = String(remain());
-  $('score').textContent = String(game.score);
-  $('misses').textContent = String(game.misses);
-  $('combo').textContent = `×${game.combo}`;
-  const pips = $('pips');
-  pips.innerHTML = '';
-  scene().diffs.forEach((_, i) => {
-    const pip = document.createElement('i');
-    if (foundSet().has(i)) pip.className = 'on';
-    pips.appendChild(pip);
-  });
-  const mm = Math.floor(Math.max(0, game.secondsLeft) / 60);
-  const ss = String(Math.floor(Math.max(0, game.secondsLeft) % 60)).padStart(2, '0');
-  const clock = $('clock');
-  clock.textContent = `${mm}:${ss}`;
-  clock.classList.toggle('low', game.secondsLeft <= 30 && game.phase === 'playing');
-  const bar = $('timebar');
-  bar.style.width = `${Math.max(0, (game.secondsLeft / scene().seconds) * 100)}%`;
-  bar.classList.toggle('low', game.secondsLeft <= 30);
-}
-
-function starsForWin() {
-  const frac = game.secondsLeft / scene().seconds;
-  if (game.misses === 0 && frac > 0.35) return 3;
-  if (game.misses <= 3 && frac > 0.12) return 2;
-  return 1;
-}
-
-function finish(won) {
-  game.phase = won ? 'won' : 'lost';
-  const overlay = $('overlay');
-  if (won) {
-    const bonus = Math.round(game.secondsLeft) * 5;
-    game.score += bonus;
-    $('overlay-stars').textContent = '★★★'.slice(0, starsForWin()) + '☆☆☆'.slice(0, 3 - starsForWin());
-    $('overlay-title').textContent = `${scene().name} complete! 🎉`;
-    $('overlay-text').textContent =
-      `All ${scene().diffs.length} differences found · time bonus +${bonus} · ` +
-      `score ${game.score} · misses ${game.misses}`;
-    $('overlay-next').textContent =
-      game.sceneIndex < SCENES.length - 1 ? `Next: ${SCENES[game.sceneIndex + 1].name} →` : 'Back to Harbor Dawn →';
-    sfxWin();
-    setMessage('Every difference circled. Beautiful hunting!', 'good');
+  if (preset) {
+    preset.foundIds.forEach((id) => game.found.add(id));
+    game.score = preset.score; game.timeLeft = preset.timeLeft;
+    if (preset.hintId) { game.hintId = preset.hintId; game.hintUntil = performance.now() + 60000; }
+    if (preset.lens) game.lens = { ...preset.lens, visible: true };
+    setMessage(preset.message);
   } else {
-    $('overlay-stars').textContent = '⏰';
-    $('overlay-title').textContent = 'Time up!';
-    $('overlay-text').textContent =
-      `${remain()} difference${remain() === 1 ? '' : 's'} stayed hidden — ` +
-      `they are ringed in blue. Score ${game.score}.`;
-    $('overlay-next').textContent = 'Try this scene again';
-    sfxLose();
-    setMessage('The blue rings show what was still hiding.', 'bad');
+    setMessage(`${scene().name}: find all ${scene().diffs.length} differences before the lanterns dim!`);
   }
-  overlay.hidden = false;
-  syncHud();
+  buildTabs(); updateHud(); draw();
 }
-
-function markAt(panel, x, y) {
-  if (game.phase !== 'playing') return;
-  const found = foundSet();
-  let best = -1, bestDist = Infinity;
-  scene().diffs.forEach((d, i) => {
-    if (found.has(i)) return;
-    const dist = Math.hypot(x - d.x, y - d.y);
-    if (dist <= d.r + 8 && dist < bestDist) { best = i; bestDist = dist; }
+function setMessage(text) { $("message").textContent = text; }
+function formatTime(sec) {
+  sec = Math.max(0, Math.ceil(sec));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+function updateHud() {
+  $("hud-found").textContent = `${game.found.size}/${scene().diffs.length}`;
+  $("hud-remain").textContent = remain();
+  $("hud-time").textContent = formatTime(game.timeLeft);
+  $("hud-time").className = game.timeLeft <= 30 && game.state === "playing" ? "low" : "";
+  $("hud-score").textContent = game.score;
+  $("hud-miss").textContent = game.misses;
+  $("hud-combo").textContent = `x${game.combo}`;
+  $("timefill").style.width = `${Math.max(0, game.timeLeft / scene().seconds * 100)}%`;
+  const pips = $("hud-pips");
+  pips.innerHTML = "";
+  scene().diffs.forEach((d) => {
+    const p = document.createElement("span");
+    p.className = "pip" + (game.found.has(d.id) ? " on" : "");
+    pips.appendChild(p);
   });
-  if (best >= 0) {
-    const now = performance.now();
-    game.combo = now - game.lastFindAt < 9000 && game.foundOrder.length > scene().tutorial
-      ? Math.min(game.combo + 1, 6) : 1;
-    game.lastFindAt = now;
-    const gained = 100 * game.combo;
-    game.score += gained;
-    game.foundOrder.push(best);
-    game.popIndex = best;
-    game.popAt = now;
-    if (game.hintIndex === best) game.hintIndex = -1;
-    sfxFound(game.combo);
-    setMessage(`+${gained} — ${scene().diffs[best].label}! ${remain()} to go.`, 'good');
-    syncHud();
-    if (remain() === 0) finish(true);
-  } else {
-    game.misses += 1;
-    game.combo = 1;
-    game.secondsLeft = Math.max(0, game.secondsLeft - 5);
-    game.wrongMark = { panel, x, y, until: performance.now() + 900 };
-    sfxMiss();
-    setMessage('Not a difference — −5 seconds. Compare the twins again…', 'bad');
-    syncHud();
-    if (game.secondsLeft <= 0) finish(false);
+  document.querySelectorAll(".panel").forEach((el, i) =>
+    el.classList.toggle("focused", i === game.focusPanel));
+}
+// ---- rendering -------------------------------------------------------
+function draw() {
+  canvases.forEach((cv, panel) => {
+    const c = cv.getContext("2d");
+    c.clearRect(0, 0, PW, PH);
+    scene().paint(c, panel === 1, null);
+    drawFoundRings(c);
+    if (game.hintId && performance.now() < game.hintUntil) drawHintRing(c);
+    if (game.missMark && game.missMark.panel === panel) drawMissMark(c);
+    drawParticles(c, panel);
+    if (game.lens.visible && panel === game.focusPanel && game.state === "playing") {
+      drawMagnifier(c, panel);
+    }
+  });
+}
+function drawFoundRings(c) {
+  let n = 0;
+  for (const d of scene().diffs) {
+    if (!game.found.has(d.id)) continue;
+    n++;
+    const r = Math.min(d.r, 46);
+    c.beginPath(); c.arc(d.x, d.y, r, 0, Math.PI * 2);
+    c.strokeStyle = "rgba(255,255,255,.9)"; c.lineWidth = 9; c.stroke();
+    c.beginPath(); c.arc(d.x, d.y, r, 0, Math.PI * 2);
+    c.strokeStyle = "#ff2e4d"; c.lineWidth = 5.5; c.stroke();
+    const bx = d.x + r * 0.78, by = d.y - r * 0.78;
+    circle(c, bx, by, 14, "#ff2e4d");
+    c.beginPath(); c.arc(bx, by, 14, 0, Math.PI * 2);
+    c.strokeStyle = "#fff"; c.lineWidth = 3; c.stroke();
+    c.fillStyle = "#fff"; c.font = "900 16px system-ui, sans-serif";
+    c.textAlign = "center"; c.textBaseline = "middle";
+    c.fillText(String(n), bx, by + 1);
   }
 }
-
-function useHint() {
-  if (game.phase !== 'playing' || remain() === 0) return;
-  const found = foundSet();
-  const hidden = scene().diffs.map((_, i) => i).filter((i) => !found.has(i));
-  game.hintIndex = hidden[Math.floor(Math.random() * hidden.length)];
-  game.hintUntil = performance.now() + 2600;
-  game.score = Math.max(0, game.score - 50);
-  game.combo = 1;
-  sfxHint();
-  setMessage('The lantern glows near one hiding difference… (−50)');
-  syncHud();
+function drawHintRing(c) {
+  const d = scene().diffs.find((x) => x.id === game.hintId);
+  if (!d) return;
+  const pulse = 1 + Math.sin(performance.now() / 160) * 0.14;
+  c.save();
+  c.setLineDash([10, 8]);
+  c.beginPath(); c.arc(d.x, d.y, Math.min(d.r, 48) * pulse, 0, Math.PI * 2);
+  c.strokeStyle = "#ffd166"; c.lineWidth = 6; c.stroke();
+  c.restore();
+  starShape(c, d.x, d.y - Math.min(d.r, 48) * pulse - 12, 11, "#ffd166");
 }
-
-/* ---------- drawing markers over the painted panels ---------- */
-function drawMarkers(ctx, panel, now) {
-  const found = foundSet();
-  game.foundOrder.forEach((diffIndex, order) => {
-    const d = scene().diffs[diffIndex];
-    const pop = diffIndex === game.popIndex
-      ? 1 + 0.45 * Math.max(0, 1 - (now - game.popAt) / 380) : 1;
-    const r = (d.r + 4) * pop;
-    ctx.strokeStyle = '#ff2333';
-    ctx.lineWidth = 4.5;
-    ctx.beginPath(); ctx.arc(d.x, d.y, r, 0, 7); ctx.stroke();
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath(); ctx.arc(d.x, d.y, r + 3.4, 0, 7); ctx.stroke();
-    const bx = d.x + r * 0.72, by = d.y - r * 0.72;
-    ctx.fillStyle = '#ff2333';
-    ctx.beginPath(); ctx.arc(bx, by, 11, 0, 7); ctx.fill();
-    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 12px Trebuchet MS, sans-serif';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText(String(order + 1), bx, by + 0.5);
-  });
-  if (game.phase === 'lost') {
-    scene().diffs.forEach((d, i) => {
-      if (found.has(i)) return;
-      ctx.strokeStyle = '#2f7bff'; ctx.lineWidth = 4.5;
-      ctx.setLineDash([9, 6]);
-      ctx.beginPath(); ctx.arc(d.x, d.y, d.r + 4, 0, 7); ctx.stroke();
-      ctx.setLineDash([]);
+function drawMissMark(c) {
+  const { x, y } = game.missMark;
+  const age = performance.now() - game.missMark.at;
+  if (age > 650) { game.missMark = null; return; }
+  c.strokeStyle = "#ff2e4d"; c.lineWidth = 7; c.lineCap = "round";
+  line(c, x - 15, y - 15, x + 15, y + 15, "#ff2e4d", 7);
+  line(c, x + 15, y - 15, x - 15, y + 15, "#ff2e4d", 7);
+}
+function drawParticles(c, panel) {
+  for (const p of game.particles) {
+    if (p.panel !== panel) continue;
+    c.globalAlpha = Math.max(0, 1 - p.age / 700);
+    starShape(c, p.x, p.y, p.r, p.col, p.age / 300);
+  }
+  c.globalAlpha = 1;
+}
+function drawMagnifier(c, panel) {
+  const { x, y, r } = game.lens;
+  c.save();
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2); c.clip();
+  c.translate(x, y); c.scale(1.9, 1.9); c.translate(-x, -y);
+  scene().paint(c, panel === 1, null);
+  drawFoundRings(c);
+  c.restore();
+  c.beginPath(); c.arc(x, y, r, 0, Math.PI * 2);
+  c.strokeStyle = "#ffd166"; c.lineWidth = 6; c.stroke();
+  c.beginPath(); c.arc(x, y, r + 5, 0, Math.PI * 2);
+  c.strokeStyle = "rgba(30,18,60,.85)"; c.lineWidth = 3; c.stroke();
+  line(c, x + r * 0.72, y + r * 0.72, x + r * 1.25, y + r * 1.25, "#ffd166", 11);
+  line(c, x - 13, y, x + 13, y, "rgba(255,46,77,.9)", 3.4);
+  line(c, x, y - 13, x, y + 13, "rgba(255,46,77,.9)", 3.4);
+}
+// ---- play ------------------------------------------------------------
+function burst(panel, x, y) {
+  const cols = ["#ffd166", "#ff5964", "#2ec4b6", "#ff7bac", "#fff"];
+  for (let i = 0; i < 22; i++) {
+    const a = Math.random() * Math.PI * 2, v = 0.05 + Math.random() * 0.16;
+    game.particles.push({
+      panel, x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.05,
+      r: 4 + Math.random() * 6, col: cols[i % cols.length], age: 0,
     });
   }
-  if (game.hintIndex >= 0 && now < game.hintUntil && game.phase === 'playing') {
-    const d = scene().diffs[game.hintIndex];
-    const pulse = 1 + 0.16 * Math.sin(now / 130);
-    ctx.strokeStyle = '#ffd60a'; ctx.lineWidth = 5;
-    ctx.setLineDash([12, 8]); ctx.lineDashOffset = -now / 40;
-    ctx.beginPath(); ctx.arc(d.x, d.y, (d.r + 12) * pulse, 0, 7); ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.font = '24px sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText('💡', d.x, d.y - d.r - 22);
-  }
-  if (game.wrongMark && game.wrongMark.panel === panel && now < game.wrongMark.until) {
-    const { x, y } = game.wrongMark;
-    ctx.strokeStyle = '#ff2333'; ctx.lineWidth = 6; ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(x - 14, y - 14); ctx.lineTo(x + 14, y + 14);
-    ctx.moveTo(x + 14, y - 14); ctx.lineTo(x - 14, y + 14);
-    ctx.stroke();
-  }
-  if (game.lens.visible && game.lens.panel === panel && game.phase === 'playing') {
-    const { x, y } = game.lens;
-    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
-    ctx.beginPath(); ctx.arc(x, y, 26, 0, 7); ctx.stroke();
-    ctx.strokeStyle = '#ffb703'; ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(x - 34, y); ctx.lineTo(x - 12, y);
-    ctx.moveTo(x + 12, y); ctx.lineTo(x + 34, y);
-    ctx.moveTo(x, y - 34); ctx.lineTo(x, y - 12);
-    ctx.moveTo(x, y + 12); ctx.lineTo(x, y + 34);
-    ctx.stroke();
-    ctx.fillStyle = '#ffb703';
-    ctx.beginPath(); ctx.arc(x, y, 3, 0, 7); ctx.fill();
-  }
 }
-
-let lastTick = performance.now();
-function frame(now) {
-  const dt = (now - lastTick) / 1000;
-  lastTick = now;
-  if (game.phase === 'playing') {
-    game.secondsLeft -= dt;
-    if (game.secondsLeft <= 0) {
-      game.secondsLeft = 0;
-      syncHud();
-      finish(false);
-    } else if (Math.floor(game.secondsLeft * 4) !== Math.floor((game.secondsLeft + dt) * 4)) {
-      syncHud();
-    }
+function markAt(panel, x, y) {
+  if (game.state !== "playing") return "over";
+  const hit = scene().diffs.find((d) =>
+    !game.found.has(d.id) && Math.hypot(d.x - x, d.y - y) <= d.r);
+  if (hit) {
+    game.found.add(hit.id);
+    const gained = 100 * game.combo;
+    game.score += gained;
+    game.combo = Math.min(5, game.combo + 1);
+    if (game.hintId === hit.id) game.hintId = null;
+    burst(0, hit.x, hit.y); burst(1, hit.x, hit.y);
+    SoundKit.found(game.combo);
+    setMessage(remain()
+      ? `✦ ${hit.label}! +${gained} — ${remain()} still hiding.`
+      : `✦ ${hit.label}! That was the last one!`);
+    updateHud(); draw();
+    if (!remain()) winScene();
+    return "found";
   }
-  paintScene(ctxL, scene().id, false, now);
-  paintScene(ctxR, scene().id, true, now);
-  drawMarkers(ctxL, 0, now);
-  drawMarkers(ctxR, 1, now);
-  requestAnimationFrame(frame);
+  game.misses++; game.combo = 1;
+  game.timeLeft = Math.max(0, game.timeLeft - 5);
+  game.missMark = { panel, x, y, at: performance.now() };
+  SoundKit.miss();
+  setMessage("Not there — the twins match at that spot. −5 seconds!");
+  updateHud(); draw();
+  return "miss";
 }
-
-/* ---------- input ---------- */
-function panelPoint(canvas, event) {
-  const rect = canvas.getBoundingClientRect();
+function useHint() {
+  if (game.state !== "playing" || !remain()) return;
+  const left = scene().diffs.filter((d) => !game.found.has(d.id));
+  const pick = left[Math.floor(Math.random() * left.length)];
+  game.hintId = pick.id;
+  game.hintUntil = performance.now() + 5000;
+  game.score = Math.max(0, game.score - 50);
+  SoundKit.hint();
+  setMessage("💡 The lantern glows near one hiding difference… (−50)");
+  updateHud(); draw();
+}
+function winScene() {
+  game.state = "won";
+  const bonus = Math.ceil(game.timeLeft) * 5;
+  game.score += bonus;
+  SoundKit.win();
+  const stars = game.misses === 0 ? 3 : game.misses <= 3 ? 2 : 1;
+  $("win-stars").textContent = "★".repeat(stars) + "☆".repeat(3 - stars);
+  $("win-title").textContent = `${scene().name} cleared!`;
+  $("win-line").textContent =
+    `All ${scene().diffs.length} differences found · time bonus +${bonus} · ` +
+    `score ${game.score} · misses ${game.misses}`;
+  $("win-next").textContent = game.sceneIndex < SCENES.length - 1
+    ? `Next: ${SCENES[game.sceneIndex + 1].name} ▸` : "Back to Harbor Dawn ▸";
+  $("win-overlay").hidden = false;
+  updateHud(); draw();
+}
+function loseScene() {
+  game.state = "lost";
+  SoundKit.lose();
+  $("win-stars").textContent = "☆☆☆";
+  $("win-title").textContent = "The lanterns dimmed…";
+  $("win-line").textContent =
+    `Time ran out with ${remain()} difference${remain() === 1 ? "" : "s"} still hiding ` +
+    `in ${scene().name}. Score ${game.score}.`;
+  $("win-next").textContent = "Try this scene again ▸";
+  $("win-overlay").hidden = false;
+  setMessage("Out of time — restart and hunt again!");
+  updateHud(); draw();
+}
+// ---- input -----------------------------------------------------------
+function canvasPoint(cv, ev) {
+  const r = cv.getBoundingClientRect();
   return {
-    x: ((event.clientX - rect.left) / rect.width) * PANEL_W,
-    y: ((event.clientY - rect.top) / rect.height) * PANEL_H,
+    x: (ev.clientX - r.left) / r.width * PW,
+    y: (ev.clientY - r.top) / r.height * PH,
   };
 }
-[left, right].forEach((canvas, panel) => {
-  canvas.addEventListener('pointerdown', (event) => {
-    game.lens.visible = false;
-    const p = panelPoint(canvas, event);
+canvases.forEach((cv, panel) => {
+  cv.addEventListener("pointermove", (ev) => {
+    const p = canvasPoint(cv, ev);
+    game.focusPanel = panel;
+    game.lens = { ...game.lens, x: p.x, y: p.y, visible: true };
+    updateHud(); draw();
+  });
+  cv.addEventListener("pointerleave", () => { game.lens.visible = false; draw(); });
+  cv.addEventListener("click", (ev) => {
+    const p = canvasPoint(cv, ev);
+    game.focusPanel = panel;
     markAt(panel, p.x, p.y);
   });
+  cv.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    game.lens.r = Math.max(40, Math.min(96, game.lens.r - Math.sign(ev.deltaY) * 8));
+    draw();
+  }, { passive: false });
 });
-
-document.addEventListener('keydown', (event) => {
-  const key = event.key.toLowerCase();
-  if (key >= '1' && key <= '4') { startScene(Number(key) - 1); return; }
-  if (key === 'h') { useHint(); return; }
-  if (key === 'r') { startScene(game.sceneIndex); return; }
-  if (key === 'm') { toggleSound(); return; }
-  const step = event.shiftKey ? 6 : 18;
-  const lens = game.lens;
-  if (key === 'tab') {
-    event.preventDefault();
-    lens.panel = lens.visible ? 1 - lens.panel : lens.panel;
-    lens.visible = true;
-  } else if (key === 'arrowleft') { lens.visible = true; lens.x = Math.max(0, lens.x - step); }
-  else if (key === 'arrowright') { lens.visible = true; lens.x = Math.min(PANEL_W, lens.x + step); }
-  else if (key === 'arrowup') { lens.visible = true; lens.y = Math.max(0, lens.y - step); }
-  else if (key === 'arrowdown') { lens.visible = true; lens.y = Math.min(PANEL_H, lens.y + step); }
-  else if (key === 'enter' || key === ' ') {
-    if (lens.visible) { event.preventDefault(); markAt(lens.panel, lens.x, lens.y); }
-  } else return;
-  if (key.startsWith('arrow')) event.preventDefault();
+document.addEventListener("keydown", (ev) => {
+  const k = ev.key;
+  if (k >= "1" && k <= "4") startScene(Number(k) - 1);
+  else if (k === "h" || k === "H") useHint();
+  else if (k === "r" || k === "R") startScene(game.sceneIndex);
+  else if (k === "m" || k === "M") toggleSound();
+  else if (k === "Tab") {
+    ev.preventDefault();
+    game.focusPanel = 1 - game.focusPanel;
+    game.lens.visible = true;
+    updateHud(); draw();
+  } else if (k.startsWith("Arrow")) {
+    ev.preventDefault();
+    const step = ev.shiftKey ? 34 : 14;
+    game.lens.visible = true;
+    if (k === "ArrowLeft") game.lens.x -= step;
+    if (k === "ArrowRight") game.lens.x += step;
+    if (k === "ArrowUp") game.lens.y -= step;
+    if (k === "ArrowDown") game.lens.y += step;
+    game.lens.x = Math.max(0, Math.min(PW, game.lens.x));
+    game.lens.y = Math.max(0, Math.min(PH, game.lens.y));
+    draw();
+  } else if (k === "Enter" || k === " ") {
+    if (game.state === "playing") { ev.preventDefault(); markAt(game.focusPanel, game.lens.x, game.lens.y); }
+  }
 });
-
 function toggleSound() {
-  const muted = toggleMute();
-  $('btn-sound').innerHTML = muted ? '🔇 Muted <kbd>M</kbd>' : '🔊 Sound <kbd>M</kbd>';
+  const muted = SoundKit.toggle();
+  $("btn-sound").innerHTML = muted ? "🔇 Muted <kbd>M</kbd>" : "🔊 Sound <kbd>M</kbd>";
 }
-$('btn-hint').addEventListener('click', useHint);
-$('btn-restart').addEventListener('click', () => startScene(game.sceneIndex));
-$('btn-sound').addEventListener('click', toggleSound);
-$('overlay-again').addEventListener('click', () => startScene(game.sceneIndex));
-$('overlay-next').addEventListener('click', () => {
-  if (game.phase === 'lost') startScene(game.sceneIndex);
+$("btn-hint").addEventListener("click", useHint);
+$("btn-restart").addEventListener("click", () => startScene(game.sceneIndex));
+$("btn-sound").addEventListener("click", toggleSound);
+$("win-again").addEventListener("click", () => startScene(game.sceneIndex));
+$("win-next").addEventListener("click", () => {
+  if (game.state === "lost") startScene(game.sceneIndex);
   else startScene((game.sceneIndex + 1) % SCENES.length);
 });
-
-/* Deep links for screenshots / sharing a scene: ?scene=2&prefind=4&hint=1 */
-const startIndex = Math.min(SCENES.length - 1, Math.max(0, Number(params.get('scene') || 1) - 1));
-const prefindParam = params.get('prefind');
-startScene(startIndex, prefindParam === null ? null : Number(prefindParam));
-if (params.get('hint') === '1') {
-  const found = foundSet();
-  game.hintIndex = scene().diffs.findIndex((_, i) => !found.has(i));
-  game.hintUntil = performance.now() + 60000;
-  setMessage('The lantern glows near one hiding difference… (−50)');
+// ---- clock -----------------------------------------------------------
+let lastFrame = performance.now();
+function frame(now) {
+  const dt = Math.min(100, now - lastFrame);
+  lastFrame = now;
+  let dirty = false;
+  if (game.state === "playing" && !params.has("still")) {
+    game.timeLeft -= dt / 1000;
+    const sec = Math.ceil(game.timeLeft);
+    if (sec !== game.lastTickSecond) {
+      game.lastTickSecond = sec;
+      if (sec <= 10 && sec > 0) SoundKit.tick();
+      updateHud();
+    }
+    if (game.timeLeft <= 0) { game.timeLeft = 0; loseScene(); }
+  }
+  if (game.particles.length) {
+    for (const p of game.particles) {
+      p.age += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 0.00035 * dt;
+    }
+    game.particles = game.particles.filter((p) => p.age < 700);
+    dirty = true;
+  }
+  if (game.hintId && now < game.hintUntil) dirty = true;
+  if (game.missMark) dirty = true;
+  if (dirty) draw();
+  requestAnimationFrame(frame);
 }
-requestAnimationFrame(frame);
-
-/* Small handle for automated play-testing. */
-window.__twinLanterns = { game, scene, remain, startScene, markAt, useHint };
+// ---- boot: optional screenshot preset (?scene=&found=&hint=&still) ---
+(function boot() {
+  const idx = Math.max(0, Math.min(SCENES.length - 1, Number(params.get("scene") || 0)));
+  const foundCount = Number(params.get("found") || 0);
+  if (foundCount > 0 || params.has("hint")) {
+    const s = SCENES[idx];
+    // Spread the pre-found rings across the whole picture, the way a
+    // real mid-game board looks, instead of clustering them in order.
+    const foundIds = [];
+    for (let i = 0; i < foundCount; i++) {
+      foundIds.push(s.diffs[Math.floor(i * s.diffs.length / foundCount)].id);
+    }
+    const next = s.diffs.find((d) => !foundIds.includes(d.id));
+    startScene(idx, {
+      foundIds,
+      score: foundCount * 100,
+      timeLeft: s.seconds - 62 - idx * 20,
+      hintId: params.has("hint") && next ? next.id : null,
+      // Lens parked beside the hinted spot so both stay readable;
+      // only shown when asked for, so most boards stay uncluttered.
+      lens: next && params.has("lens") ? {
+        x: Math.max(70, Math.min(PW - 70, next.x - 118)),
+        y: Math.max(70, Math.min(PH - 70, next.y + 84)),
+        r: 52,
+      } : null,
+      message: params.has("hint")
+        ? "💡 The lantern glows near one hiding difference… (−50)"
+        : `${foundCount} differences are already circled for you — find the other ${s.diffs.length - foundCount}!`,
+    });
+    game.focusPanel = 1;
+    updateHud(); draw();
+  } else {
+    startScene(idx);
+  }
+  requestAnimationFrame(frame);
+  if (params.has("test")) runSelfTest();
+})();
+// Headless self-test (?test=1): real clicks through markAt, win path,
+// hint, keyboard lens; verdict lands in the title and window.__test.
+function runSelfTest() {
+  const log = [];
+  startScene(0);
+  log.push("miss=" + markAt(0, 310, 60));
+  useHint();
+  log.push("hint=" + (game.hintId ? "set" : "none"));
+  game.focusPanel = 1; game.lens.x = scene().diffs[0].x; game.lens.y = scene().diffs[0].y;
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+  log.push("keyboardFound=" + game.found.size);
+  scene().diffs.slice(1).forEach((d, i) => markAt(i % 2, d.x, d.y));
+  log.push("found=" + game.found.size + "/" + scene().diffs.length);
+  log.push("state=" + game.state);
+  log.push("winVisible=" + !$("win-overlay").hidden);
+  log.push("score=" + game.score);
+  startScene(3);
+  log.push("reefDiffs=" + scene().diffs.length);
+  window.__test = log.join(" ");
+  document.title = "TEST " + window.__test;
+  setMessage("Self-test: " + window.__test);
+}
